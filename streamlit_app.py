@@ -1,101 +1,94 @@
-# streamlit_app.py
-# Interfaz final para el operador manual
-
 import streamlit as st
 import pandas as pd
-from datetime import datetime, timedelta
+from datetime import datetime
 from data_engine import DataEngine
 from signal_engine import generate_signal, rank_signals
-from risk_engine import RiskEngine
-from database import get_history, get_stats, init_db
 
-# Inicializar base de datos
-init_db()
+st.set_page_config(page_title="Junk Toys - Radar de Oportunidades", layout="wide")
+st.title("📊 Radar de Señales - Top 10 Long / Top 10 Short")
 
-st.set_page_config(page_title="Golden Capital Engine Ω", layout="centered")
-st.title("🕹🃏♥️🎲🎴 JUNK TOYS ENGINE Ω🎃🎃🎁🎎🛒📍")
-st.caption("Manual Execution Terminal – Decisión instantánea")
+# Inicializar DataEngine
+@st.cache_resource
+def init_data_engine():
+    return DataEngine()
 
-# Configuración del usuario
-capital = st.sidebar.number_input("Capital (USDT)", value=10.0, step=1.0)
-max_leverage = st.sidebar.slider("Apalancamiento máximo", 1, 10, 5)
-universe = st.sidebar.multiselect(
-    "Activos a analizar",
-    ["BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT", "ADA/USDT"],
-    default=["SOL/USDT", "BTC/USDT", "ETH/USDT"]
-)
+data_engine = init_data_engine()
 
-# Estado del sistema (persistente)
-if 'risk_engine' not in st.session_state:
-    st.session_state.risk_engine = RiskEngine(capital, max_leverage)
+# Parámetros de la señal (ajústalos a tu gusto)
+MIN_SCORE = 0.25       # antes 0.38
+ADX_THRESHOLD = 18     # antes 24
+KER_THRESHOLD = 0.35   # antes 0.52
+TIMEFRAME = '5m'
+LIMIT = 300            # velas para tener datos suficientes
 
-# Botón de actualización
-if st.button("🔄 Actualizar señal"):
-    data_engine = DataEngine()
-    signals = []
-    for symbol in universe:
-        try:
-            df, ex = data_engine.fetch_ohlcv(symbol, timeframe='5m', limit=200)
-            sig = generate_signal(symbol, df)
-            if sig:
-                signals.append(sig)
-        except Exception as e:
-            st.warning(f"No se pudo obtener datos de {symbol}: {e}")
+# Botón para actualizar
+if st.button("🔄 Generar ranking ahora"):
+    with st.spinner("Analizando todos los pares..."):
+        # Obtener lista de símbolos
+        symbols = data_engine.get_usdt_pairs(min_volume_usd=500000)
+        st.write(f"📈 Analizando {len(symbols)} pares...")
 
-    if not signals:
-        st.error("⛔ No hay oportunidad con ventaja estadística en este momento.")
-        st.info("Espera el siguiente análisis (5 minutos).")
-    else:
-        best = rank_signals(signals, max_positions=1)[0]
-        # Aplicar gestión de riesgo
-        risk = st.session_state.risk_engine
-        if risk.is_in_cooldown():
-            st.warning(f"⏳ Cooldown activo hasta {risk.cooldown_until.strftime('%H:%M')}")
-            st.stop()
+        all_signals = []
+        progress_bar = st.progress(0)
+        for i, symbol in enumerate(symbols):
+            progress_bar.progress((i+1)/len(symbols))
+            df, exchange = data_engine.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=LIMIT)
+            if df is not None and len(df) >= 60:
+                sig = generate_signal(symbol, df, min_score=MIN_SCORE, 
+                                      adx_threshold=ADX_THRESHOLD, 
+                                      ker_threshold=KER_THRESHOLD)
+                if sig:
+                    all_signals.append(sig)
 
-        leverage = risk.get_leverage(volatility_factor=best['atr'] / best['entry'] * 100)
-        # Mostrar señal
-        st.success(f"✅ SEÑAL ACTIVA – {best['symbol']}")
-        col1, col2 = st.columns(2)
-        with col1:
-            st.metric("Acción", "COMPRAR LONG" if best['direction'] == 'Long' else "VENDER SHORT")
-            st.metric("Precio actual", f"{best['entry']:.4f}")
-            st.metric("Zona de entrada", f"{best['entry']*0.998:.4f} - {best['entry']*1.002:.4f}")
-            st.metric("Tiempo disponible", f"{best['expiration_minutes']} minutos")
-        with col2:
-            st.metric("Apalancamiento", f"{leverage}x")
-            st.metric("Take Profit", f"{best['tp']:.4f} (+{((best['tp']/best['entry']-1)*100):.2f}%)")
-            st.metric("Trailing Stop", "Activ. 0.3%, Dist. 1.2 ATR")
-            st.metric("Riesgo actual", "Bajo" if leverage < 3 else "Medio")
+        # Separar long y short
+        long_signals = [s for s in all_signals if s.get('direction') == 'long']
+        short_signals = [s for s in all_signals if s.get('direction') == 'short']
 
-        # Instrucciones
-        st.markdown("---")
-        st.subheader("📋 INSTRUCCIONES DE EJECUCIÓN")
-        st.markdown(f"""
-        1. **Abrir orden a mercado** en {best['symbol']}
-        2. **Aplicar apalancamiento {leverage}x**
-        3. **Colocar Take Profit** en {best['tp']:.4f}
-        4. **Colocar Stop Loss** en {best['sl']:.4f}
-        5. **Configurar Trailing Stop**: activación +0.3%, distancia 1.2 ATR
-        6. **Esperar resultado**. El sistema se actualizará automáticamente.
-        """)
+        # Ordenar: long por score descendente, short por score ascendente (más negativo = mejor)
+        long_signals.sort(key=lambda x: x['score'], reverse=True)
+        short_signals.sort(key=lambda x: x['score'])  # score negativo
 
-        # Estadísticas de racha
-        st.markdown("---")
-        st.subheader("📊 ESTADO DE RACHA")
-        st.write(f"Victorias consecutivas: {risk.consecutive_wins}")
-        st.write(f"Pérdidas consecutivas: {risk.consecutive_losses}")
-        if risk.cooldown_until:
-            st.info(f"Cooldown programado hasta {risk.cooldown_until.strftime('%H:%M')}")
+        top_long = long_signals[:10]
+        top_short = short_signals[:10]
 
-# Historial y estadísticas
-st.sidebar.markdown("---")
-if st.sidebar.button("📈 Ver historial"):
-    history = get_history(20)
-    stats = get_stats()
-    if not history.empty:
-        st.dataframe(history[['symbol', 'direction', 'entry_price', 'exit_price', 'pnl', 'result']])
-    if stats:
-        st.metric("Win Rate", f"{stats.get('win_rate', 0)*100:.1f}%")
-        st.metric("Profit Factor", f"{stats.get('profit_factor', 0):.2f}")
-        st.metric("Total PnL", f"{stats.get('total_pnl', 0):.2f} USDT")
+        # Guardar en session_state para mostrarlos
+        st.session_state['top_long'] = top_long
+        st.session_state['top_short'] = top_short
+        st.session_state['last_update'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        st.session_state['total_signals'] = len(all_signals)
+
+# Mostrar los rankings si existen
+if 'top_long' in st.session_state:
+    st.success(f"✅ Última actualización: {st.session_state['last_update']} - Señales totales: {st.session_state['total_signals']}")
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        st.subheader("🟢 TOP 10 LONG")
+        if st.session_state['top_long']:
+            df_long = pd.DataFrame(st.session_state['top_long'])
+            # Seleccionar columnas relevantes
+            df_long = df_long[['symbol', 'score', 'entry', 'stop_loss', 'take_profit', 'regime', 'adx', 'ker']]
+            df_long['score'] = df_long['score'].round(3)
+            df_long['entry'] = df_long['entry'].round(2)
+            df_long['stop_loss'] = df_long['stop_loss'].round(2)
+            df_long['take_profit'] = df_long['take_profit'].round(2)
+            st.dataframe(df_long, use_container_width=True)
+        else:
+            st.info("No se encontraron señales LONG")
+
+    with col2:
+        st.subheader("🔴 TOP 10 SHORT")
+        if st.session_state['top_short']:
+            df_short = pd.DataFrame(st.session_state['top_short'])
+            df_short = df_short[['symbol', 'score', 'entry', 'stop_loss', 'take_profit', 'regime', 'adx', 'ker']]
+            df_short['score'] = df_short['score'].round(3)
+            df_short['entry'] = df_short['entry'].round(2)
+            df_short['stop_loss'] = df_short['stop_loss'].round(2)
+            df_short['take_profit'] = df_short['take_profit'].round(2)
+            st.dataframe(df_short, use_container_width=True)
+        else:
+            st.info("No se encontraron señales SHORT")
+
+else:
+    st.info("Presiona 'Generar ranking ahora' para obtener las señales.")
