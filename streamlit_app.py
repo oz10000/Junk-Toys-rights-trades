@@ -7,57 +7,58 @@ from signal_engine import generate_signal, rank_signals
 st.set_page_config(page_title="Junk Toys - Radar de Oportunidades", layout="wide")
 st.title("📊 Radar de Señales - Top 10 Long / Top 10 Short")
 
-# Inicializar DataEngine
 @st.cache_resource
 def init_data_engine():
     return DataEngine()
 
 data_engine = init_data_engine()
 
-# Parámetros de la señal (ajústalos a tu gusto)
-MIN_SCORE = 0.25       # antes 0.38
-ADX_THRESHOLD = 18     # antes 24
-KER_THRESHOLD = 0.35   # antes 0.52
+MIN_SCORE = 0.25
+ADX_THRESHOLD = 18
+KER_THRESHOLD = 0.35
 TIMEFRAME = '5m'
-LIMIT = 300            # velas para tener datos suficientes
+LIMIT = 300
 
-# Botón para actualizar
+# Si el método no existe, usar lista fija
+if not hasattr(data_engine, 'get_usdt_pairs'):
+    # Definir una función local que devuelva pares conocidos
+    def get_usdt_pairs_fallback(min_volume_usd=None, max_pairs=200):
+        return ["BTC/USDT", "ETH/USDT", "BNB/USDT", "SOL/USDT", "XRP/USDT",
+                "DOGE/USDT", "ADA/USDT", "AVAX/USDT", "DOT/USDT", "LINK/USDT",
+                "MATIC/USDT", "UNI/USDT", "ATOM/USDT", "LTC/USDT", "BCH/USDT",
+                "NEAR/USDT", "ALGO/USDT", "VET/USDT", "ICP/USDT", "FTM/USDT"]
+    data_engine.get_usdt_pairs = get_usdt_pairs_fallback
+
 if st.button("🔄 Generar ranking ahora"):
     with st.spinner("Analizando todos los pares..."):
-        # Obtener lista de símbolos
         symbols = data_engine.get_usdt_pairs(min_volume_usd=500000)
         st.write(f"📈 Analizando {len(symbols)} pares...")
-
         all_signals = []
         progress_bar = st.progress(0)
         for i, symbol in enumerate(symbols):
             progress_bar.progress((i+1)/len(symbols))
             df, exchange = data_engine.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=LIMIT)
             if df is not None and len(df) >= 60:
-                sig = generate_signal(symbol, df, min_score=MIN_SCORE, 
-                                      adx_threshold=ADX_THRESHOLD, 
+                sig = generate_signal(symbol, df, min_score=MIN_SCORE,
+                                      adx_threshold=ADX_THRESHOLD,
                                       ker_threshold=KER_THRESHOLD)
                 if sig:
                     all_signals.append(sig)
 
-        # Separar long y short
         long_signals = [s for s in all_signals if s.get('direction') == 'long']
         short_signals = [s for s in all_signals if s.get('direction') == 'short']
 
-        # Ordenar: long por score descendente, short por score ascendente (más negativo = mejor)
         long_signals.sort(key=lambda x: x['score'], reverse=True)
-        short_signals.sort(key=lambda x: x['score'])  # score negativo
+        short_signals.sort(key=lambda x: x['score'])
 
         top_long = long_signals[:10]
         top_short = short_signals[:10]
 
-        # Guardar en session_state para mostrarlos
         st.session_state['top_long'] = top_long
         st.session_state['top_short'] = top_short
         st.session_state['last_update'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         st.session_state['total_signals'] = len(all_signals)
 
-# Mostrar los rankings si existen
 if 'top_long' in st.session_state:
     st.success(f"✅ Última actualización: {st.session_state['last_update']} - Señales totales: {st.session_state['total_signals']}")
 
@@ -67,7 +68,6 @@ if 'top_long' in st.session_state:
         st.subheader("🟢 TOP 10 LONG")
         if st.session_state['top_long']:
             df_long = pd.DataFrame(st.session_state['top_long'])
-            # Seleccionar columnas relevantes
             df_long = df_long[['symbol', 'score', 'entry', 'stop_loss', 'take_profit', 'regime', 'adx', 'ker']]
             df_long['score'] = df_long['score'].round(3)
             df_long['entry'] = df_long['entry'].round(2)
