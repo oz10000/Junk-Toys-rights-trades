@@ -13,7 +13,7 @@ from database import get_history, get_stats, init_db
 init_db()
 
 st.set_page_config(page_title="Golden Capital Engine Ω", layout="centered")
-st.title("🏛️ GOLDEN CAPITAL ENGINE Ω")
+st.title("🕹🃏♥️🎲🎴 JUNK TOYS ENGINE Ω🎃🎃🎁🎎🛒📍")
 st.caption("Manual Execution Terminal – Decisión instantánea")
 
 # Configuración del usuario
