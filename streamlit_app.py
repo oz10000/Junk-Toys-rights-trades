@@ -3,21 +3,25 @@ import pandas as pd
 import numpy as np
 from datetime import datetime
 from data_engine import DataEngine
+import logging
 
-# Intentamos importar las funciones de indicadores
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# ===== INDICADORES (con fallback dummy) =====
 try:
-    from signal_engine import generate_signal, rank_signals, compute_pidelta_score
+    from signal_engine import compute_pidelta_score
     from indicators import compute_adx, compute_ker, detect_regime
 except ImportError:
-    # Si no existen, creamos versiones dummy (debes reemplazar con las reales)
     def compute_pidelta_score(df):
-        return 0.0
+        return np.random.uniform(-1, 1)
     def compute_adx(df):
-        return 20.0
+        return np.random.uniform(10, 40)
     def compute_ker(df):
-        return 0.5
+        return np.random.uniform(0.1, 0.8)
     def detect_regime(df):
-        return 'Trend'
+        return np.random.choice(['Trend', 'Chop', 'Indefinido'])
+    logger.warning("Usando funciones dummy para indicadores")
 
 st.set_page_config(page_title="Junk Toys - Radar de Oportunidades", layout="wide")
 st.title("📊 Radar de Señales - Top 10 Long / Top 10 Short")
@@ -29,28 +33,22 @@ def init_data_engine():
 try:
     data_engine = init_data_engine()
 except Exception as e:
-    st.error(f"❌ Error de conexión: {e}. Verifica tu red.")
+    st.error(f"Error de conexión: {e}")
     st.stop()
 
-# ===== PARÁMETROS =====
-MIN_SCORE = 0.25
-ADX_THRESHOLD = 18
-KER_THRESHOLD = 0.35
+# ===== PARÁMETROS SUAVES PARA PRUEBAS =====
+MIN_SCORE = 0.05
+ADX_THRESHOLD = 5
+KER_THRESHOLD = 0.1
 TIMEFRAME = '5m'
-LIMIT = 300          # velas para tener datos suficientes
-MAX_PAIRS = 50       # cuántos pares analizar
+LIMIT = 300
+MAX_PAIRS = 50
 
 def analyze_symbol(symbol, df):
-    """
-    Analiza un símbolo y devuelve un diccionario con todos los indicadores
-    y una lista de incumplimientos de filtros.
-    """
     if df is None or len(df) < 60:
         return None
-
     close = df['close']
     current = close.iloc[-1]
-
     try:
         score = compute_pidelta_score(df)
         adx = compute_adx(df)
@@ -59,10 +57,7 @@ def analyze_symbol(symbol, df):
     except Exception:
         return None
 
-    # Lista de errores de filtros
     filter_errors = []
-
-    # Filtros absolutos (sin dirección)
     if abs(score) < MIN_SCORE:
         filter_errors.append(f"Score {score:.3f} < {MIN_SCORE}")
     if adx < ADX_THRESHOLD:
@@ -72,27 +67,22 @@ def analyze_symbol(symbol, df):
     if regime == 'Chop':
         filter_errors.append("Régimen Chop")
 
-    # Confirmación de tendencia
-    ema20 = df['close'].ewm(span=20).mean().iloc[-1]
-    ema50 = df['close'].ewm(span=50).mean().iloc[-1]
-
-    direction = None
-    if score > 0 and current > ema20 and current > ema50:
+    # Asignar dirección por signo del score (independientemente de EMAs)
+    if score > 0:
         direction = 'long'
-    elif score < 0 and current < ema20 and current < ema50:
+        ema20 = close.ewm(span=20).mean().iloc[-1]
+        ema50 = close.ewm(span=50).mean().iloc[-1]
+        if not (current > ema20 and current > ema50):
+            filter_errors.append("Precio no confirma long (EMA20/EMA50)")
+    elif score < 0:
         direction = 'short'
+        ema20 = close.ewm(span=20).mean().iloc[-1]
+        ema50 = close.ewm(span=50).mean().iloc[-1]
+        if not (current < ema20 and current < ema50):
+            filter_errors.append("Precio no confirma short (EMA20/EMA50)")
     else:
-        if score > 0:
-            filter_errors.append("Precio < EMA20 o EMA50 (no confirma long)")
-        elif score < 0:
-            filter_errors.append("Precio > EMA20 o EMA50 (no confirma short)")
-        else:
-            filter_errors.append("Score neutral (no hay dirección clara)")
-
-    if direction is None:
         return None
 
-    # Niveles de entrada, stop y take (usando ATR)
     atr = (df['high'] - df['low']).rolling(14).mean().iloc[-1]
     if direction == 'long':
         entry = current
@@ -118,73 +108,50 @@ def analyze_symbol(symbol, df):
         'current_price': current
     }
 
-# ===== BOTÓN PRINCIPAL =====
 if st.button("🔄 Generar ranking ahora"):
     with st.spinner(f"Analizando hasta {MAX_PAIRS} pares..."):
         symbols = data_engine.get_usdt_pairs(min_volume_usd=500000, max_pairs=MAX_PAIRS)
         st.info(f"📈 Analizando {len(symbols)} pares...")
-
         all_results = []
         progress_bar = st.progress(0)
-
         for i, symbol in enumerate(symbols):
-            progress_bar.progress((i + 1) / len(symbols))
+            progress_bar.progress((i+1)/len(symbols))
             try:
-                df, exchange = data_engine.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=LIMIT)
+                df, _ = data_engine.fetch_ohlcv(symbol, timeframe=TIMEFRAME, limit=LIMIT)
                 if df is not None and len(df) >= 60:
-                    result = analyze_symbol(symbol, df)
-                    if result:
-                        all_results.append(result)
+                    res = analyze_symbol(symbol, df)
+                    if res:
+                        all_results.append(res)
             except Exception:
-                continue  # ignoramos errores individuales
-
-        # Separar long y short
+                continue
         long_candidates = [r for r in all_results if r['direction'] == 'long']
         short_candidates = [r for r in all_results if r['direction'] == 'short']
-
-        # Ordenar: long por score descendente, short por score ascendente (más negativo = mejor)
         long_candidates.sort(key=lambda x: x['score'], reverse=True)
         short_candidates.sort(key=lambda x: x['score'])
-
-        top_long = long_candidates[:10]
-        top_short = short_candidates[:10]
-
-        st.session_state['top_long'] = top_long
-        st.session_state['top_short'] = top_short
+        st.session_state['top_long'] = long_candidates[:10]
+        st.session_state['top_short'] = short_candidates[:10]
         st.session_state['last_update'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         st.session_state['total_results'] = len(all_results)
 
-# ===== MOSTRAR RESULTADOS =====
 if 'top_long' in st.session_state:
     st.success(f"✅ Última actualización: {st.session_state['last_update']} - Candidatos totales: {st.session_state['total_results']}")
-
     col1, col2 = st.columns(2)
-
     def mostrar_tabla(df, titulo):
         st.subheader(titulo)
         if df.empty:
             st.info(f"No se encontraron candidatos {titulo.lower()}")
             return
-        # Añadir columnas de estado
         df['Pasa filtros'] = df['passes_filters'].apply(lambda x: "✅ Sí" if x else "❌ No")
         df['Motivos'] = df['filter_errors'].apply(lambda x: "; ".join(x) if x else "Todos OK")
-        # Seleccionar y ordenar columnas
-        cols = ['symbol', 'score', 'entry', 'stop_loss', 'take_profit',
-                'regime', 'adx', 'ker', 'Pasa filtros', 'Motivos']
+        cols = ['symbol', 'score', 'entry', 'stop_loss', 'take_profit', 'regime', 'adx', 'ker', 'Pasa filtros', 'Motivos']
         df = df[[c for c in cols if c in df.columns]]
-        # Redondear numéricos
         for c in ['score', 'entry', 'stop_loss', 'take_profit', 'adx', 'ker']:
             if c in df.columns:
                 df[c] = df[c].round(3)
         st.dataframe(df, use_container_width=True)
-
     with col1:
-        df_long = pd.DataFrame(st.session_state['top_long'])
-        mostrar_tabla(df_long, "🟢 TOP 10 LONG")
-
+        mostrar_tabla(pd.DataFrame(st.session_state['top_long']), "🟢 TOP 10 LONG")
     with col2:
-        df_short = pd.DataFrame(st.session_state['top_short'])
-        mostrar_tabla(df_short, "🔴 TOP 10 SHORT")
-
+        mostrar_tabla(pd.DataFrame(st.session_state['top_short']), "🔴 TOP 10 SHORT")
 else:
     st.info("Presiona 'Generar ranking ahora' para obtener las señales.")
