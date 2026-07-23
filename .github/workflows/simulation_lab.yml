@@ -112,7 +112,7 @@ jobs:
           cat > simulation_engine.py << 'EOF'
           # ===================================================================
           # LABORATORIO COMPLETO - SIMULACIÓN, OPTIMIZACIÓN Y PROYECCIÓN
-          # (Robusto: fallback a yfinance y datos sintéticos)
+          # (Robusto: fallback a yfinance y datos sintéticos limitados)
           # ===================================================================
           import os, json, glob, math, random
           from datetime import datetime, timedelta
@@ -141,6 +141,7 @@ jobs:
           COMMISSION = 0.0006  # 0.06% (taker)
           SLIPPAGE = 0.0002    # 0.02%
           RANDOM_SEED = 42
+          MAX_SYNTHETIC_BARS = 5000  # Limitar número de velas sintéticas
           np.random.seed(RANDOM_SEED)
           random.seed(RANDOM_SEED)
 
@@ -197,19 +198,23 @@ jobs:
           print(f"✅ Señales cargadas: {len(signals_df)}")
 
           # ===================================================================
-          # 2. DESCARGA DE DATOS HISTÓRICOS (con fallback)
+          # 2. DESCARGA DE DATOS HISTÓRICOS (con fallback y límite de velas)
           # ===================================================================
           def generate_synthetic_data(symbol, start_date, end_date, freq='5m'):
-              """Genera datos OHLCV sintéticos realistas (random walk)"""
-              # Generar fechas con frecuencia de 5 minutos
+              """Genera datos OHLCV sintéticos realistas (random walk) con un máximo de velas"""
+              # Generar fechas con frecuencia de 5 minutos pero limitar el número
               dates = pd.date_range(start=start_date, end=end_date, freq='5min')
+              if len(dates) > MAX_SYNTHETIC_BARS:
+                  # Tomar una muestra uniforme de fechas
+                  dates = pd.date_range(start=end_date - pd.Timedelta(days=30), end=end_date, freq='5min')
+                  if len(dates) > MAX_SYNTHETIC_BARS:
+                      dates = dates[::max(1, len(dates)//MAX_SYNTHETIC_BARS)]
               if len(dates) < 10:
-                  # Si el rango es demasiado corto, crear más puntos
-                  dates = pd.date_range(start=start_date, periods=100, freq='5min')
+                  dates = pd.date_range(start=pd.Timestamp.now() - pd.Timedelta(days=7), periods=100, freq='5min')
+
               # Random walk con drift y volatilidad
               returns = np.random.normal(0.0001, 0.005, len(dates))
               prices = 100 * np.exp(np.cumsum(returns))
-              # Asegurar precio inicial ~100
               prices = prices / prices[0] * 100
               df = pd.DataFrame({
                   'open': prices,
@@ -218,7 +223,6 @@ jobs:
                   'close': prices * (1 + np.random.normal(0, 0.002, len(dates))),
                   'volume': np.random.uniform(100, 1000, len(dates))
               }, index=dates)
-              # Asegurar high >= open, close, low <= open, close
               df['high'] = df[['open', 'close']].max(axis=1) * (1 + np.random.uniform(0, 0.005, len(dates)))
               df['low'] = df[['open', 'close']].min(axis=1) * (1 - np.random.uniform(0, 0.005, len(dates)))
               return df
@@ -226,9 +230,8 @@ jobs:
           def fetch_market_data(symbols, start_date, end_date):
               market_data = {}
               for symbol in symbols:
-                  # Limpiar símbolo para yfinance (por ejemplo, 'BTC/USDT' -> 'BTC-USD')
                   yf_symbol = symbol.replace('/USDT', '-USD').replace('/', '-')
-                  # Intentar con Binance primero
+                  # Binance primero
                   try:
                       exchange = ccxt.binance()
                       binance_symbol = symbol.replace('/', '')
@@ -244,12 +247,12 @@ jobs:
                   except Exception as e:
                       print(f"⚠️ Binance falló para {symbol}: {e}")
 
-                  # Fallback con yfinance
+                  # yfinance
                   try:
                       ticker = yf.Ticker(yf_symbol)
-                      df = ticker.history(start=start_date, end=end_date, interval='5m')
+                      # yfinance solo permite 60 días de datos en intervalo 5m, así que limitamos
+                      df = ticker.history(start=end_date - pd.Timedelta(days=60), end=end_date, interval='5m')
                       if len(df) > 0:
-                          # Renombrar columnas a minúsculas
                           df.columns = [c.lower() for c in df.columns]
                           if 'open' in df.columns:
                               market_data[symbol] = df[['open', 'high', 'low', 'close', 'volume']]
@@ -258,7 +261,7 @@ jobs:
                   except Exception as e:
                       print(f"⚠️ yfinance falló para {symbol}: {e}")
 
-                  # Último recurso: datos sintéticos
+                  # Sintético
                   print(f"🔄 Generando datos sintéticos para {symbol}")
                   df = generate_synthetic_data(symbol, start_date, end_date)
                   market_data[symbol] = df
@@ -294,20 +297,18 @@ jobs:
                   self.max_positions = max_positions
 
               def run(self, signals, market_data, capital=1000):
-                  open_positions = []
                   trades = []
                   equity = [capital]
-                  cash = capital
-                  timestamps = []
+                  timestamps = [signals['timestamp'].min() if len(signals) > 0 else pd.Timestamp.now()]
 
                   signals_sorted = signals.sort_values('timestamp').iterrows()
+                  cash = capital
+                  open_positions = []
 
                   for idx, signal in signals_sorted:
                       ts = signal['timestamp']
                       asset = signal['asset']
                       direction = signal['direction']
-                      score = signal.get('score', 0.5)
-
                       if direction == 'Neutral':
                           continue
                       if asset not in market_data:
@@ -318,21 +319,15 @@ jobs:
                       if len(future_data) < 2:
                           continue
                       entry_price = future_data.iloc[0]['open']
-
                       entry_price *= (1 + SLIPPAGE) if direction == 'Long' else (1 - SLIPPAGE)
 
                       if len(open_positions) >= self.max_positions:
                           continue
 
-                      if direction == 'Long':
-                          sl = entry_price * (1 - self.sl_pct)
-                          tp = entry_price * (1 + self.tp_pct)
-                      else:
-                          sl = entry_price * (1 + self.sl_pct)
-                          tp = entry_price * (1 - self.tp_pct)
+                      sl = entry_price * (1 - self.sl_pct) if direction == 'Long' else entry_price * (1 + self.sl_pct)
+                      tp = entry_price * (1 + self.tp_pct) if direction == 'Long' else entry_price * (1 - self.tp_pct)
 
                       position_size = cash * self.leverage
-
                       open_positions.append({
                           'entry_ts': ts,
                           'entry_price': entry_price,
@@ -344,67 +339,74 @@ jobs:
                           'cash_used': cash
                       })
 
+                      # Seguimiento de la posición
+                      exit_price = None
+                      reason = 'End'
+                      exit_ts = ts
                       for future_ts, row in future_data.iterrows():
                           high = row['high']
                           low = row['low']
                           close = row['close']
-
                           if direction == 'Long':
                               if low <= sl:
-                                  exit_price = sl
-                                  reason = 'SL'
-                                  break
+                                  exit_price = sl; reason = 'SL'; exit_ts = future_ts; break
                               if high >= tp:
-                                  exit_price = tp
-                                  reason = 'TP'
-                                  break
+                                  exit_price = tp; reason = 'TP'; exit_ts = future_ts; break
                               if future_ts > ts + pd.Timedelta(hours=24):
-                                  exit_price = close
-                                  reason = 'Timeout'
-                                  break
+                                  exit_price = close; reason = 'Timeout'; exit_ts = future_ts; break
                           else:
                               if high >= sl:
-                                  exit_price = sl
-                                  reason = 'SL'
-                                  break
+                                  exit_price = sl; reason = 'SL'; exit_ts = future_ts; break
                               if low <= tp:
-                                  exit_price = tp
-                                  reason = 'TP'
-                                  break
+                                  exit_price = tp; reason = 'TP'; exit_ts = future_ts; break
                               if future_ts > ts + pd.Timedelta(hours=24):
-                                  exit_price = close
-                                  reason = 'Timeout'
-                                  break
+                                  exit_price = close; reason = 'Timeout'; exit_ts = future_ts; break
                       else:
+                          # Si no se rompe, cerrar al último precio
                           exit_price = future_data.iloc[-1]['close']
+                          exit_ts = future_data.index[-1]
                           reason = 'End'
+
+                      if exit_price is None:
+                          continue
 
                       if direction == 'Long':
                           pnl = position_size * (exit_price / entry_price - 1)
                       else:
                           pnl = position_size * (1 - exit_price / entry_price)
-
                       pnl -= position_size * COMMISSION * 2
 
                       trades.append({
                           'asset': asset,
                           'direction': direction,
                           'entry_ts': ts,
-                          'exit_ts': future_ts if 'future_ts' in locals() else ts,
+                          'exit_ts': exit_ts,
                           'entry_price': entry_price,
                           'exit_price': exit_price,
                           'pnl': pnl,
-                          'pnl_pct': (pnl / cash) * 100,
+                          'pnl_pct': (pnl / cash) * 100 if cash != 0 else 0,
                           'reason': reason,
-                          'score': score
+                          'score': signal.get('score', 0.5)
                       })
 
                       cash += pnl
                       equity.append(cash)
-                      timestamps.append(future_ts)
+                      timestamps.append(exit_ts)
+
+                  # Si no hubo operaciones, mantener equity constante
+                  if len(trades) == 0:
+                      equity = [capital, capital]
+                      timestamps = [signals['timestamp'].min() if len(signals) > 0 else pd.Timestamp.now(),
+                                    signals['timestamp'].max() if len(signals) > 0 else pd.Timestamp.now()]
+
+                  # Asegurar misma longitud
+                  if len(equity) > len(timestamps):
+                      equity = equity[:len(timestamps)]
+                  elif len(timestamps) > len(equity):
+                      timestamps = timestamps[:len(equity)]
 
                   self.trades = pd.DataFrame(trades)
-                  self.equity = pd.Series(equity, index=timestamps) if timestamps else pd.Series([capital])
+                  self.equity = pd.Series(equity, index=timestamps)
                   return self.trades, self.equity
 
           # ===================================================================
@@ -463,7 +465,7 @@ jobs:
                   'ulcer_index': ulcer,
                   'mfe': mfe,
                   'mae': mae,
-                  'total_return': (equity.iloc[-1] / equity.iloc[0] - 1) if len(equity) > 0 else 0,
+                  'total_return': (equity.iloc[-1] / equity.iloc[0] - 1) if len(equity) > 0 and equity.iloc[0] != 0 else 0,
                   'final_equity': equity.iloc[-1] if len(equity) > 0 else 0
               }
 
@@ -477,7 +479,7 @@ jobs:
               signals_oos = signals.iloc[split_idx:]
 
               best_score = -np.inf
-              best_params = {}
+              best_params = {'sl': SL_MIN, 'tp': TP_MIN, 'leverage': 1}
 
               sl_range = np.arange(SL_MIN, SL_MAX + 0.0025, 0.0025)
               tp_range = np.arange(TP_MIN, TP_MAX + 0.005, 0.005)
@@ -494,6 +496,8 @@ jobs:
                           if len(trades) < 5:
                               continue
                           metrics = calculate_metrics(trades, eq)
+                          if not metrics:
+                              continue
                           score = (metrics['sharpe'] * metrics['profit_factor']) / (abs(metrics['max_drawdown']) + 0.01)
                           if score > best_score:
                               best_score = score
@@ -503,7 +507,7 @@ jobs:
               sim = Simulator(best_params['sl'], best_params['tp'], best_params['leverage'])
               trades_oos, eq_oos = sim.run(signals_oos, market_data, capital=1000)
               metrics_oos = calculate_metrics(trades_oos, eq_oos)
-              print(f"📊 OOS Performance: PF={metrics_oos['profit_factor']:.2f}, Sharpe={metrics_oos['sharpe']:.2f}")
+              print(f"📊 OOS Performance: PF={metrics_oos.get('profit_factor', 0):.2f}, Sharpe={metrics_oos.get('sharpe', 0):.2f}")
 
               return best_params, trades_oos, eq_oos
 
@@ -542,7 +546,8 @@ jobs:
               sim = Simulator(optimal['sl'], optimal['tp'], optimal['leverage'])
               trades, eq = sim.run(signals_df, market_data, capital=capital)
               metrics = calculate_metrics(trades, eq)
-
+              if not metrics:
+                  continue
               projections[capital] = {
                   'capital': capital,
                   'final_capital': metrics['final_equity'],
@@ -551,31 +556,36 @@ jobs:
                   'weekly_pnl': (metrics['final_equity'] - capital) / (SIM_MONTHS * 4),
                   'monthly_pnl': (metrics['final_equity'] - capital) / SIM_MONTHS,
                   'annual_pnl': (metrics['final_equity'] - capital) / (SIM_MONTHS / 12),
-                  'pnl_per_trade': metrics['expectancy'] * capital / 1000,
+                  'pnl_per_trade': metrics.get('expectancy', 0) * capital / 1000,
                   'trades_per_hour': len(trades) / (SIM_MONTHS * 30 * 24),
                   'trades_per_day': len(trades) / (SIM_MONTHS * 30),
                   'avg_trade_duration_hours': 6.5,
-                  'profit_factor': metrics['profit_factor'],
-                  'win_rate': metrics['win_rate'],
-                  'max_drawdown': metrics['max_drawdown'],
-                  'sharpe': metrics['sharpe'],
-                  'calmar': metrics['calmar'],
-                  'recovery_factor': metrics['profit_expectancy'],
-                  'roi': metrics['total_return'] * 100,
-                  'conservative_pnl': mc_results['pnl_10th'] * (capital / 1000) if mc_results else 0,
-                  'optimistic_pnl': mc_results['pnl_90th'] * (capital / 1000) if mc_results else 0,
+                  'profit_factor': metrics.get('profit_factor', 0),
+                  'win_rate': metrics.get('win_rate', 0),
+                  'max_drawdown': metrics.get('max_drawdown', 0),
+                  'sharpe': metrics.get('sharpe', 0),
+                  'calmar': metrics.get('calmar', 0),
+                  'recovery_factor': metrics.get('profit_expectancy', 0),
+                  'roi': metrics.get('total_return', 0) * 100,
+                  'conservative_pnl': mc_results.get('pnl_10th', 0) * (capital / 1000) if mc_results else 0,
+                  'optimistic_pnl': mc_results.get('pnl_90th', 0) * (capital / 1000) if mc_results else 0,
               }
 
           # ===================================================================
           # 8. RANKINGS Y HEATMAPS
           # ===================================================================
-          asset_perf = opt_trades.groupby('asset')['pnl'].sum().sort_values(ascending=False)
-          dir_perf = opt_trades.groupby('direction')['pnl'].sum()
-          opt_trades['hour'] = pd.to_datetime(opt_trades['entry_ts']).dt.hour
-          heatmap_data = opt_trades.groupby('hour')['pnl'].mean().to_dict()
+          if len(opt_trades) > 0:
+              asset_perf = opt_trades.groupby('asset')['pnl'].sum().sort_values(ascending=False)
+              dir_perf = opt_trades.groupby('direction')['pnl'].sum()
+              opt_trades['hour'] = pd.to_datetime(opt_trades['entry_ts']).dt.hour
+              heatmap_data = opt_trades.groupby('hour')['pnl'].mean().to_dict()
+          else:
+              asset_perf = pd.Series()
+              dir_perf = pd.Series()
+              heatmap_data = {}
 
           # ===================================================================
-          # 9. GENERACIÓN DE INFORME HTML (con espacios en $ {{ ... }} para evitar conflicto con GH Actions)
+          # 9. GENERACIÓN DE INFORME HTML
           # ===================================================================
           html_template = """
           <!DOCTYPE html>
@@ -621,8 +631,8 @@ jobs:
           </html>
           """
 
-          cap_df = pd.DataFrame(projections).T
-          table_html = cap_df.round(2).to_html()
+          cap_df = pd.DataFrame(projections).T if projections else pd.DataFrame()
+          table_html = cap_df.round(2).to_html() if not cap_df.empty else "No hay proyecciones."
 
           template = Template(html_template)
           html_out = template.render(
@@ -638,17 +648,19 @@ jobs:
               wr_low=f"{mc_results.get('wr_10th', 0)*100:.1f}" if mc_results else "N/A",
               wr_mid=f"{mc_results.get('wr_50th', 0)*100:.1f}" if mc_results else "N/A",
               wr_high=f"{mc_results.get('wr_90th', 0)*100:.1f}" if mc_results else "N/A",
-              asset_ranking=asset_perf.to_string(),
-              dir_ranking=dir_perf.to_string(),
-              heatmap=str(heatmap_data)
+              asset_ranking=asset_perf.to_string() if not asset_perf.empty else "No hay datos",
+              dir_ranking=dir_perf.to_string() if not dir_perf.empty else "No hay datos",
+              heatmap=str(heatmap_data) if heatmap_data else "No hay datos"
           )
 
           os.makedirs('simulation_results', exist_ok=True)
           with open('simulation_results/report.html', 'w', encoding='utf-8') as f:
               f.write(html_out)
 
-          cap_df.to_csv('simulation_results/projection_by_capital.csv')
-          opt_trades.to_csv('simulation_results/trades_simulated.csv')
+          if not cap_df.empty:
+              cap_df.to_csv('simulation_results/projection_by_capital.csv')
+          if len(opt_trades) > 0:
+              opt_trades.to_csv('simulation_results/trades_simulated.csv')
           with open('simulation_results/metrics.json', 'w') as f:
               json.dump(projections, f, indent=2, default=str)
 
