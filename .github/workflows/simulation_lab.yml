@@ -560,15 +560,15 @@ jobs:
           <h2>🎯 Escenarios (basados en Monte Carlo)</h2>
           <div class="scenario conservador">
               <h3>🟡 Conservador (10th Percentile)</h3>
-              <p>PnL estimado (1000 USDT): ${{ conservative }} | Win Rate: {{ wr_low }}%</p>
+              <p>PnL estimado (1000 USDT): $ {{ conservative }} | Win Rate: {{ wr_low }}%</p>
           </div>
           <div class="scenario probable">
               <h3>🔵 Probable (50th Percentile)</h3>
-              <p>PnL estimado (1000 USDT): ${{ probable }} | Win Rate: {{ wr_mid }}%</p>
+              <p>PnL estimado (1000 USDT): $ {{ probable }} | Win Rate: {{ wr_mid }}%</p>
           </div>
           <div class="scenario optimista">
               <h3>🟢 Optimista (90th Percentile)</h3>
-              <p>PnL estimado (1000 USDT): ${{ optimistic }} | Win Rate: {{ wr_high }}%</p>
+              <p>PnL estimado (1000 USDT): $ {{ optimistic }} | Win Rate: {{ wr_high }}%</p>
           </div>
 
           <h2>📉 Ranking por Activo</h2>
