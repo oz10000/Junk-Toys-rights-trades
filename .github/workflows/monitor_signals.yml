@@ -1,0 +1,135 @@
+name: Monitor Signals (Engine Runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      duration_minutes:
+        description: 'Duración total (minutos)'
+        required: false
+        default: '300'
+        type: string
+      interval_minutes:
+        description: 'Intervalo entre ejecuciones (minutos)'
+        required: false
+        default: '5'
+        type: string
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout repository (engine)
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Cache dependencies
+        uses: actions/cache@v3
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+          restore-keys: |
+            ${{ runner.os }}-pip-
+
+      - name: Install engine dependencies
+        run: |
+          pip install --upgrade pip
+          if [ -f "requirements.txt" ]; then pip install -r requirements.txt; fi
+          if [ -f "setup.py" ]; then pip install -e .; fi
+
+      - name: Detect main script
+        id: detect
+        run: |
+          SCRIPT=""
+          for s in $(find . -maxdepth 3 -name "*.py" | grep -E "(main|run|bot|app|server|streamlit)\.py$" | head -1); do
+            if [ -f "$s" ]; then SCRIPT="$s"; break; fi
+          done
+          if [ -z "$SCRIPT" ]; then
+            SCRIPT=$(find . -maxdepth 2 -name "*.py" | xargs grep -l "signal\|trade\|strategy" | head -1)
+          fi
+          echo "script=${SCRIPT:-main.py}" >> $GITHUB_OUTPUT
+
+      - name: Run monitoring loop
+        id: run_loop
+        continue-on-error: true
+        env:
+          DURATION_MINUTES: ${{ github.event.inputs.duration_minutes || '300' }}
+          INTERVAL_MINUTES: ${{ github.event.inputs.interval_minutes || '5' }}
+        run: |
+          SCRIPT="${{ steps.detect.outputs.script }}"
+          DURATION_SEC=$((DURATION_MINUTES * 60))
+          INTERVAL_SEC=$((INTERVAL_MINUTES * 60))
+          END_TIME=$((SECONDS + DURATION_SEC))
+          ITERATION=0
+
+          mkdir -p output logs reports signals trades metrics csv json
+
+          while [ $SECONDS -lt $END_TIME ]; do
+            ITERATION=$((ITERATION + 1))
+            TIMESTAMP=$(date +"%Y%m%d_%H%M%S")
+            RUN_DIR="output/run_${TIMESTAMP}"
+            mkdir -p "$RUN_DIR"
+
+            echo "=== 🚀 Iteración $ITERATION - $TIMESTAMP ==="
+            START_ITER=$SECONDS
+
+            python "$SCRIPT" 2>&1 | tee "$RUN_DIR/console.log"
+
+            END_ITER=$SECONDS
+            DURATION_ITER=$((END_ITER - START_ITER))
+
+            for dir in logs reports signals trades metrics csv json; do
+              if [ -d "$dir" ] && [ "$(ls -A $dir 2>/dev/null)" ]; then
+                cp -r "$dir"/* "$RUN_DIR/" 2>/dev/null || true
+              fi
+            done
+
+            cat > "$RUN_DIR/iteration_metadata.json" << EOF
+            {
+              "iteration": $ITERATION,
+              "timestamp": "$TIMESTAMP",
+              "start_utc": "$(date -u +"%Y-%m-%d %H:%M:%S" -d @$START_ITER)",
+              "end_utc": "$(date -u +"%Y-%m-%d %H:%M:%S" -d @$END_ITER)",
+              "duration_seconds": $DURATION_ITER,
+              "script": "$SCRIPT"
+            }
+            EOF
+
+            REMAINING=$((END_TIME - SECONDS))
+            echo "⏳ Tiempo restante: $((REMAINING / 60)) minutos"
+
+            if [ $SECONDS -lt $END_TIME ] && [ $REMAINING -gt $INTERVAL_SEC ]; then
+              echo "💤 Esperando $INTERVAL_MINUTES minutos..."
+              sleep $INTERVAL_SEC
+            fi
+          done
+
+          echo "iterations=$ITERATION" >> $GITHUB_OUTPUT
+
+      - name: Compress raw output
+        if: always()
+        run: |
+          tar -czf monitor_raw.tar.gz output/ logs/ reports/ signals/ trades/ metrics/ csv/ json/ 2>/dev/null || true
+          echo "✅ Compresión completada: $(du -h monitor_raw.tar.gz | cut -f1)"
+
+      - name: Upload comprehensive artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: monitor-signals-${{ github.run_id }}
+          path: |
+            monitor_raw.tar.gz
+            output/
+            logs/
+            reports/
+            signals/
+            trades/
+            metrics/
+            csv/
+            json/
+          compression-level: 9
+          if-no-files-found: ignore
