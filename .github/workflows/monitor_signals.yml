@@ -88,16 +88,14 @@ jobs:
               fi
             done
 
-            cat > "$RUN_DIR/iteration_metadata.json" << EOF
-            {
-              "iteration": $ITERATION,
-              "timestamp": "$TIMESTAMP",
-              "start_utc": "$(date -u +"%Y-%m-%d %H:%M:%S" -d @$START_ITER)",
-              "end_utc": "$(date -u +"%Y-%m-%d %H:%M:%S" -d @$END_ITER)",
-              "duration_seconds": $DURATION_ITER,
-              "script": "$SCRIPT"
-            }
-            EOF
+            # Escribir metadatos sin usar here-document (evita errores de sintaxis)
+            printf '{\n  "iteration": %s,\n  "timestamp": "%s",\n  "start_utc": "%s",\n  "end_utc": "%s",\n  "duration_seconds": %s,\n  "script": "%s"\n}\n' \
+              "$ITERATION" \
+              "$TIMESTAMP" \
+              "$(date -u +"%Y-%m-%d %H:%M:%S" -d @$START_ITER)" \
+              "$(date -u +"%Y-%m-%d %H:%M:%S" -d @$END_ITER)" \
+              "$DURATION_ITER" \
+              "$SCRIPT" > "$RUN_DIR/iteration_metadata.json"
 
             REMAINING=$((END_TIME - SECONDS))
             echo "⏳ Tiempo restante: $((REMAINING / 60)) minutos"
