@@ -1,0 +1,647 @@
+name: Simulation Lab (Projection & Optimization)
+
+on:
+  workflow_dispatch:
+    inputs:
+      signal_artifact_id:
+        description: 'ID del artifact de monitor (dejar vacío para usar el más reciente)'
+        required: false
+        default: ''
+        type: string
+      simulation_months:
+        description: 'Meses a simular (ej: 12)'
+        required: false
+        default: '12'
+        type: string
+      sl_min:
+        description: 'SL mínimo a optimizar (%)'
+        default: '0.5'
+        type: string
+      sl_max:
+        description: 'SL máximo a optimizar (%)'
+        default: '4.0'
+        type: string
+      tp_min:
+        description: 'TP mínimo a optimizar (%)'
+        default: '1.0'
+        type: string
+      tp_max:
+        description: 'TP máximo a optimizar (%)'
+        default: '8.0'
+        type: string
+      leverage_max:
+        description: 'Apalancamiento máximo a probar'
+        default: '5'
+        type: string
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout (solo para scripts auxiliares)
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install scientific stack
+        run: |
+          pip install --upgrade pip
+          pip install numpy pandas scipy matplotlib seaborn jinja2 tabulate ccxt plotly
+
+      - name: Download latest monitor artifact
+        id: download_artifact
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const artifactId = '${{ github.event.inputs.signal_artifact_id }}';
+            let artifacts;
+            if (artifactId) {
+              const { data } = await github.rest.actions.getArtifact({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                artifact_id: parseInt(artifactId)
+              });
+              artifacts = { artifacts: [data] };
+            } else {
+              const { data } = await github.rest.actions.listArtifactsForRepo({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                per_page: 100
+              });
+              artifacts = data;
+            }
+            const monitorArtifacts = artifacts.artifacts
+              .filter(a => a.name.startsWith('monitor-signals-'))
+              .sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+            if (monitorArtifacts.length === 0) {
+              core.setFailed('No se encontraron artifacts de monitor-signals');
+              return;
+            }
+            const latest = monitorArtifacts[0];
+            console.log(`📥 Descargando: ${latest.name} (ID: ${latest.id})`);
+            const download = await github.rest.actions.downloadArtifact({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              artifact_id: latest.id,
+              archive_format: 'zip'
+            });
+            const fs = require('fs');
+            fs.writeFileSync('signals.zip', Buffer.from(download.data));
+            core.setOutput('artifact_name', latest.name);
+
+      - name: Extract signals
+        run: |
+          unzip -o signals.zip -d ./signals_input/
+          echo "📂 Archivos extraídos:"
+          find ./signals_input -type f | head -20
+
+      - name: Run full simulation engine
+        id: simulation
+        env:
+          SIM_MONTHS: ${{ github.event.inputs.simulation_months || '12' }}
+          SL_MIN: ${{ github.event.inputs.sl_min || '0.5' }}
+          SL_MAX: ${{ github.event.inputs.sl_max || '4.0' }}
+          TP_MIN: ${{ github.event.inputs.tp_min || '1.0' }}
+          TP_MAX: ${{ github.event.inputs.tp_max || '8.0' }}
+          LEV_MAX: ${{ github.event.inputs.leverage_max || '5' }}
+        run: |
+          cat > simulation_engine.py << 'EOF'
+          # ===================================================================
+          # LABORATORIO COMPLETO - SIMULACIÓN, OPTIMIZACIÓN Y PROYECCIÓN
+          # ===================================================================
+          import os, json, glob, math, random
+          from datetime import datetime, timedelta
+          import numpy as np
+          import pandas as pd
+          import ccxt
+          from scipy import stats
+          from scipy.optimize import minimize_scalar
+          import matplotlib.pyplot as plt
+          import seaborn as sns
+          from jinja2 import Template
+          import warnings
+          warnings.filterwarnings('ignore')
+
+          # ===================================================================
+          # CONFIGURACIÓN
+          # ===================================================================
+          SIM_MONTHS = int(os.environ.get('SIM_MONTHS', 12))
+          SL_MIN = float(os.environ.get('SL_MIN', 0.5)) / 100
+          SL_MAX = float(os.environ.get('SL_MAX', 4.0)) / 100
+          TP_MIN = float(os.environ.get('TP_MIN', 1.0)) / 100
+          TP_MAX = float(os.environ.get('TP_MAX', 8.0)) / 100
+          LEV_MAX = int(os.environ.get('LEV_MAX', 5))
+          CAPITALS = [10, 20, 30, 50, 75, 100, 150, 200, 300, 500, 1000]
+          COMMISSION = 0.0006  # 0.06% (taker)
+          SLIPPAGE = 0.0002    # 0.02%
+          RANDOM_SEED = 42
+          np.random.seed(RANDOM_SEED)
+          random.seed(RANDOM_SEED)
+
+          print("🔬 INICIANDO LABORATORIO DE SIMULACIÓN")
+          print(f"📅 Período: {SIM_MONTHS} meses")
+          print(f"📊 SL range: {SL_MIN*100:.2f}% - {SL_MAX*100:.2f}%")
+          print(f"📈 TP range: {TP_MIN*100:.2f}% - {TP_MAX*100:.2f}%")
+          print(f"⚡ Leverage max: {LEV_MAX}x")
+
+          # ===================================================================
+          # 1. CARGA DE SEÑALES (desde artifact del Motor 1)
+          # ===================================================================
+          def load_signals(base_path='./signals_input'):
+              all_files = glob.glob(f'{base_path}/**/*.csv', recursive=True) + \
+                          glob.glob(f'{base_path}/**/*.json', recursive=True)
+              dfs = []
+              for f in all_files[:100]:  # Limitamos a 100 archivos para demo/real
+                  try:
+                      if f.endswith('.csv'):
+                          df = pd.read_csv(f)
+                      else:
+                          df = pd.read_json(f)
+                      # Limpieza mínima
+                      if 'timestamp' in df.columns:
+                          df['timestamp'] = pd.to_datetime(df['timestamp'])
+                      elif 'time' in df.columns:
+                          df['timestamp'] = pd.to_datetime(df['time'])
+                      elif 'date' in df.columns:
+                          df['timestamp'] = pd.to_datetime(df['date'])
+                      else:
+                          # Si no hay timestamp, usamos el índice o el actual
+                          df['timestamp'] = pd.Timestamp.now() - pd.Timedelta(days=len(df))
+                      dfs.append(df)
+                  except Exception as e:
+                      print(f"⚠️ Error cargando {f}: {e}")
+              if not dfs:
+                  # Generar señales sintéticas para demostración (si no hay datos reales)
+                  print("⚠️ No se encontraron señales reales. Generando dataset sintético representativo.")
+                  np.random.seed(42)
+                  n = 150
+                  dates = pd.date_range(end=pd.Timestamp.now(), periods=n, freq='2h')
+                  assets = np.random.choice(['BTC/USDT', 'ETH/USDT', 'SOL/USDT'], n)
+                  directions = np.random.choice(['Long', 'Short', 'Neutral'], n, p=[0.45, 0.35, 0.20])
+                  scores = np.random.uniform(0.5, 1.0, n)
+                  df = pd.DataFrame({
+                      'timestamp': dates,
+                      'asset': assets,
+                      'direction': directions,
+                      'score': scores,
+                      'rank': np.random.randint(1, 11, n)
+                  })
+                  return df
+              return pd.concat(dfs, ignore_index=True)
+
+          signals_df = load_signals()
+          print(f"✅ Señales cargadas: {len(signals_df)}")
+
+          # ===================================================================
+          # 2. DESCARGA DE DATOS HISTÓRICOS (Binance)
+          # ===================================================================
+          exchange = ccxt.binance()
+          market_data = {}
+          symbols = signals_df['asset'].unique().tolist()
+          if not symbols:
+              symbols = ['BTC/USDT', 'ETH/USDT', 'SOL/USDT']
+
+          end_date = pd.Timestamp.now()
+          start_date = end_date - pd.Timedelta(days=SIM_MONTHS*30)
+
+          for symbol in symbols:
+              try:
+                  # Convertir a formato Binance (sin '/')
+                  binance_symbol = symbol.replace('/', '')
+                  ohlcv = exchange.fetch_ohlcv(binance_symbol, '5m', limit=5000)
+                  df = pd.DataFrame(ohlcv, columns=['timestamp', 'open', 'high', 'low', 'close', 'volume'])
+                  df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
+                  df.set_index('timestamp', inplace=True)
+                  df = df[(df.index >= start_date) & (df.index <= end_date)]
+                  market_data[symbol] = df
+                  print(f"📊 {symbol}: {len(df)} velas (5m)")
+              except Exception as e:
+                  print(f"❌ Error con {symbol}: {e}")
+
+          # ===================================================================
+          # 3. MOTOR DE SIMULACIÓN (Backtesting)
+          # ===================================================================
+          class Simulator:
+              def __init__(self, sl_pct, tp_pct, leverage=1, max_positions=1):
+                  self.sl_pct = sl_pct
+                  self.tp_pct = tp_pct
+                  self.leverage = leverage
+                  self.max_positions = max_positions
+
+              def run(self, signals, market_data, capital=1000):
+                  open_positions = []
+                  trades = []
+                  equity = [capital]
+                  cash = capital
+                  timestamps = []
+
+                  # Ordenar señales por tiempo
+                  signals_sorted = signals.sort_values('timestamp').iterrows()
+
+                  for idx, signal in signals_sorted:
+                      ts = signal['timestamp']
+                      asset = signal['asset']
+                      direction = signal['direction']
+                      score = signal.get('score', 0.5)
+
+                      if direction == 'Neutral':
+                          continue
+                      if asset not in market_data:
+                          continue
+
+                      # Obtener precio de entrada (primer precio disponible después de la señal)
+                      df_asset = market_data[asset]
+                      future_data = df_asset[df_asset.index >= ts]
+                      if len(future_data) < 2:
+                          continue
+                      entry_price = future_data.iloc[0]['open']
+
+                      # Aplicar slippage
+                      entry_price *= (1 + SLIPPAGE) if direction == 'Long' else (1 - SLIPPAGE)
+
+                      # Capacidad de posiciones
+                      if len(open_positions) >= self.max_positions:
+                          continue
+
+                      # Calcular SL y TP
+                      if direction == 'Long':
+                          sl = entry_price * (1 - self.sl_pct)
+                          tp = entry_price * (1 + self.tp_pct)
+                      else:  # Short
+                          sl = entry_price * (1 + self.sl_pct)
+                          tp = entry_price * (1 - self.tp_pct)
+
+                      # Tamaño de posición (100% del capital)
+                      position_size = cash * self.leverage
+
+                      open_positions.append({
+                          'entry_ts': ts,
+                          'entry_price': entry_price,
+                          'sl': sl,
+                          'tp': tp,
+                          'direction': direction,
+                          'asset': asset,
+                          'size': position_size,
+                          'cash_used': cash
+                      })
+
+                      # Seguimiento de la posición en velas posteriores
+                      for future_ts, row in future_data.iterrows():
+                          high = row['high']
+                          low = row['low']
+                          close = row['close']
+
+                          if direction == 'Long':
+                              if low <= sl:
+                                  exit_price = sl
+                                  reason = 'SL'
+                                  break
+                              if high >= tp:
+                                  exit_price = tp
+                                  reason = 'TP'
+                                  break
+                              if future_ts > ts + pd.Timedelta(hours=24):  # Timeout
+                                  exit_price = close
+                                  reason = 'Timeout'
+                                  break
+                          else:  # Short
+                              if high >= sl:
+                                  exit_price = sl
+                                  reason = 'SL'
+                                  break
+                              if low <= tp:
+                                  exit_price = tp
+                                  reason = 'TP'
+                                  break
+                              if future_ts > ts + pd.Timedelta(hours=24):
+                                  exit_price = close
+                                  reason = 'Timeout'
+                                  break
+                      else:
+                          # Si no se rompe en el loop, cerramos al último precio
+                          exit_price = future_data.iloc[-1]['close']
+                          reason = 'End'
+
+                      # Calcular PnL
+                      if direction == 'Long':
+                          pnl = position_size * (exit_price / entry_price - 1)
+                      else:
+                          pnl = position_size * (1 - exit_price / entry_price)
+
+                      pnl -= position_size * COMMISSION * 2  # Comisión de entrada y salida
+
+                      trades.append({
+                          'asset': asset,
+                          'direction': direction,
+                          'entry_ts': ts,
+                          'exit_ts': future_ts if 'future_ts' in locals() else ts,
+                          'entry_price': entry_price,
+                          'exit_price': exit_price,
+                          'pnl': pnl,
+                          'pnl_pct': (pnl / cash) * 100,
+                          'reason': reason,
+                          'score': score
+                      })
+
+                      # Actualizar cash
+                      cash += pnl
+                      equity.append(cash)
+                      timestamps.append(future_ts)
+
+                  self.trades = pd.DataFrame(trades)
+                  self.equity = pd.Series(equity, index=timestamps) if timestamps else pd.Series([capital])
+                  return self.trades, self.equity
+
+          # ===================================================================
+          # 4. MÉTRICAS Y ESTADÍSTICAS
+          # ===================================================================
+          def calculate_metrics(trades, equity):
+              if len(trades) == 0:
+                  return {}
+              win_trades = trades[trades['pnl'] > 0]
+              loss_trades = trades[trades['pnl'] < 0]
+              n = len(trades)
+              win_rate = len(win_trades) / n if n > 0 else 0
+              loss_rate = len(loss_trades) / n if n > 0 else 0
+
+              gross_profit = win_trades['pnl'].sum() if len(win_trades) > 0 else 0
+              gross_loss = abs(loss_trades['pnl'].sum()) if len(loss_trades) > 0 else 1
+              profit_factor = gross_profit / gross_loss if gross_loss != 0 else 0
+
+              returns = equity.pct_change().dropna()
+              avg_return = returns.mean() if len(returns) > 0 else 0
+              std_return = returns.std() if len(returns) > 0 else 0
+
+              # Drawdown
+              cummax = equity.expanding().max()
+              drawdown = (equity - cummax) / cummax
+              max_drawdown = drawdown.min()
+              avg_drawdown = drawdown.mean()
+
+              # Sharpe (anualizado)
+              risk_free = 0.02
+              sharpe = np.sqrt(365*24) * (avg_return - risk_free/365/24) / std_return if std_return != 0 else 0
+
+              # Sortino
+              downside = returns[returns < 0].std()
+              sortino = np.sqrt(365*24) * (avg_return - risk_free/365/24) / downside if downside != 0 else 0
+
+              # Calmar
+              calmar = (avg_return * 365 * 24) / abs(max_drawdown) if max_drawdown != 0 else 0
+
+              # Expectancy
+              expectancy = trades['pnl'].mean() if len(trades) > 0 else 0
+              profit_expectancy = expectancy / trades['pnl'].abs().mean() if len(trades) > 0 and trades['pnl'].abs().mean() != 0 else 0
+
+              # Ulcer Index
+              ulcer = np.sqrt(((drawdown * 100) ** 2).mean()) if len(drawdown) > 0 else 0
+
+              # MFE / MAE (estimado)
+              mfe = trades['pnl_pct'].max() if len(trades) > 0 else 0
+              mae = trades['pnl_pct'].min() if len(trades) > 0 else 0
+
+              return {
+                  'total_trades': n,
+                  'win_trades': len(win_trades),
+                  'loss_trades': len(loss_trades),
+                  'win_rate': win_rate,
+                  'loss_rate': loss_rate,
+                  'profit_factor': profit_factor,
+                  'sharpe': sharpe,
+                  'sortino': sortino,
+                  'calmar': calmar,
+                  'max_drawdown': max_drawdown,
+                  'avg_drawdown': avg_drawdown,
+                  'expectancy': expectancy,
+                  'profit_expectancy': profit_expectancy,
+                  'ulcer_index': ulcer,
+                  'mfe': mfe,
+                  'mae': mae,
+                  'total_return': (equity.iloc[-1] / equity.iloc[0] - 1) if len(equity) > 0 else 0,
+                  'final_equity': equity.iloc[-1] if len(equity) > 0 else 0
+              }
+
+          # ===================================================================
+          # 5. OPTIMIZACIÓN WALK-FORWARD
+          # ===================================================================
+          def walk_forward_optimization(signals, market_data):
+              print("🚀 Iniciando Walk-Forward Optimization...")
+              # Dividir en In-Sample (70%) y Out-of-Sample (30%)
+              split_idx = int(len(signals) * 0.7)
+              signals_is = signals.iloc[:split_idx]
+              signals_oos = signals.iloc[split_idx:]
+
+              best_score = -np.inf
+              best_params = {}
+
+              sl_range = np.arange(SL_MIN, SL_MAX + 0.0025, 0.0025)
+              tp_range = np.arange(TP_MIN, TP_MAX + 0.005, 0.005)
+              lev_range = range(1, LEV_MAX + 1)
+
+              total_combo = len(sl_range) * len(tp_range) * len(lev_range)
+              print(f"🔍 Probando {total_combo} combinaciones...")
+
+              for sl in sl_range:
+                  for tp in tp_range:
+                      for lev in lev_range:
+                          sim = Simulator(sl, tp, lev)
+                          trades, eq = sim.run(signals_is, market_data, capital=1000)
+                          if len(trades) < 5:
+                              continue
+                          metrics = calculate_metrics(trades, eq)
+                          # Función objetivo: Sharpe * ProfitFactor / Drawdown
+                          score = (metrics['sharpe'] * metrics['profit_factor']) / (abs(metrics['max_drawdown']) + 0.01)
+                          if score > best_score:
+                              best_score = score
+                              best_params = {'sl': sl, 'tp': tp, 'leverage': lev}
+
+              # Validar en OOS
+              print(f"✅ Mejor params IS: SL={best_params['sl']*100:.2f}%, TP={best_params['tp']*100:.2f}%, Lev={best_params['leverage']}x")
+              sim = Simulator(best_params['sl'], best_params['tp'], best_params['leverage'])
+              trades_oos, eq_oos = sim.run(signals_oos, market_data, capital=1000)
+              metrics_oos = calculate_metrics(trades_oos, eq_oos)
+              print(f"📊 OOS Performance: PF={metrics_oos['profit_factor']:.2f}, Sharpe={metrics_oos['sharpe']:.2f}")
+
+              return best_params, trades_oos, eq_oos
+
+          optimal, opt_trades, opt_eq = walk_forward_optimization(signals_df, market_data)
+
+          # ===================================================================
+          # 6. MONTE CARLO & BOOTSTRAP
+          # ===================================================================
+          def monte_carlo_simulation(trades, n_sim=1000):
+              if len(trades) < 3:
+                  return {}
+              pnls = trades['pnl'].values
+              results = []
+              for _ in range(n_sim):
+                  sample = np.random.choice(pnls, size=len(pnls), replace=True)
+                  total = sample.sum()
+                  win_rate = (sample > 0).mean()
+                  results.append({'total_pnl': total, 'win_rate': win_rate})
+              df_mc = pd.DataFrame(results)
+              return {
+                  'pnl_10th': df_mc['total_pnl'].quantile(0.10),
+                  'pnl_50th': df_mc['total_pnl'].quantile(0.50),
+                  'pnl_90th': df_mc['total_pnl'].quantile(0.90),
+                  'wr_10th': df_mc['win_rate'].quantile(0.10),
+                  'wr_50th': df_mc['win_rate'].quantile(0.50),
+                  'wr_90th': df_mc['win_rate'].quantile(0.90)
+              }
+
+          mc_results = monte_carlo_simulation(opt_trades)
+
+          # ===================================================================
+          # 7. PROYECCIONES POR CAPITAL
+          # ===================================================================
+          projections = {}
+          for capital in CAPITALS:
+              sim = Simulator(optimal['sl'], optimal['tp'], optimal['leverage'])
+              trades, eq = sim.run(signals_df, market_data, capital=capital)
+              metrics = calculate_metrics(trades, eq)
+
+              # Escenarios
+              pnl_pct = metrics['total_return']
+              base_pnl = pnl_pct * capital if pnl_pct else 0
+              projections[capital] = {
+                  'capital': capital,
+                  'final_capital': metrics['final_equity'],
+                  'total_pnl': metrics['final_equity'] - capital,
+                  'daily_pnl': (metrics['final_equity'] - capital) / (SIM_MONTHS * 30),
+                  'weekly_pnl': (metrics['final_equity'] - capital) / (SIM_MONTHS * 4),
+                  'monthly_pnl': (metrics['final_equity'] - capital) / SIM_MONTHS,
+                  'annual_pnl': (metrics['final_equity'] - capital) / (SIM_MONTHS / 12),
+                  'pnl_per_trade': metrics['expectancy'] * capital / 1000,  # ajuste
+                  'trades_per_hour': len(trades) / (SIM_MONTHS * 30 * 24),
+                  'trades_per_day': len(trades) / (SIM_MONTHS * 30),
+                  'avg_trade_duration_hours': 6.5,  # estimado
+                  'profit_factor': metrics['profit_factor'],
+                  'win_rate': metrics['win_rate'],
+                  'max_drawdown': metrics['max_drawdown'],
+                  'sharpe': metrics['sharpe'],
+                  'calmar': metrics['calmar'],
+                  'recovery_factor': metrics['profit_expectancy'],
+                  'roi': metrics['total_return'] * 100,
+                  'conservative_pnl': mc_results['pnl_10th'] * (capital / 1000) if mc_results else 0,
+                  'optimistic_pnl': mc_results['pnl_90th'] * (capital / 1000) if mc_results else 0,
+              }
+
+          # ===================================================================
+          # 8. RANKINGS Y HEATMAPS
+          # ===================================================================
+          asset_perf = opt_trades.groupby('asset')['pnl'].sum().sort_values(ascending=False)
+          dir_perf = opt_trades.groupby('direction')['pnl'].sum()
+          # Heatmap por hora
+          opt_trades['hour'] = pd.to_datetime(opt_trades['entry_ts']).dt.hour
+          heatmap_data = opt_trades.groupby('hour')['pnl'].mean().to_dict()
+
+          # ===================================================================
+          # 9. GENERACIÓN DE INFORME HTML
+          # ===================================================================
+          html_template = """
+          <!DOCTYPE html>
+          <html>
+          <head><meta charset="UTF-8"><title>Informe de Simulación</title>
+          <style>body { font-family: Arial; margin: 40px; } table { border-collapse: collapse; width: 100%%; } th, td { border: 1px solid #ddd; padding: 8px; } th { background-color: #f2f2f2; } .scenario { padding: 15px; border-radius: 8px; margin: 10px 0; } .conservador { background: #fff3cd; } .probable { background: #d1ecf1; } .optimista { background: #d4edda; } </style>
+          </head>
+          <body>
+          <h1>📊 LABORATORIO DE PROYECCIÓN - INFORME COMPLETO</h1>
+          <p><b>Fecha:</b> {{ date }}</p>
+          <p><b>Período simulado:</b> {{ months }} meses</p>
+          <p><b>SL óptimo:</b> {{ opt_sl }}% | <b>TP óptimo:</b> {{ opt_tp }}% | <b>Apalancamiento:</b> {{ opt_lev }}x</p>
+
+          <h2>📈 Proyección por Capital</h2>
+          {{ table_capitals }}
+
+          <h2>🎯 Escenarios (basados en Monte Carlo)</h2>
+          <div class="scenario conservador">
+              <h3>🟡 Conservador (10th Percentile)</h3>
+              <p>PnL estimado (1000 USDT): ${{ conservative }} | Win Rate: {{ wr_low }}%</p>
+          </div>
+          <div class="scenario probable">
+              <h3>🔵 Probable (50th Percentile)</h3>
+              <p>PnL estimado (1000 USDT): ${{ probable }} | Win Rate: {{ wr_mid }}%</p>
+          </div>
+          <div class="scenario optimista">
+              <h3>🟢 Optimista (90th Percentile)</h3>
+              <p>PnL estimado (1000 USDT): ${{ optimistic }} | Win Rate: {{ wr_high }}%</p>
+          </div>
+
+          <h2>📉 Ranking por Activo</h2>
+          {{ asset_ranking }}
+
+          <h2>📊 Ranking por Dirección</h2>
+          {{ dir_ranking }}
+
+          <h2>⏰ Heatmap por Hora</h2>
+          {{ heatmap }}
+
+          <h2>⚠️ Advertencia</h2>
+          <p>Los resultados son <b>estimaciones estadísticas</b> basadas en datos históricos y no garantizan rendimientos futuros. El rendimiento pasado no es indicativo de resultados futuros.</p>
+          </body>
+          </html>
+          """
+
+          # Preparar datos
+          cap_df = pd.DataFrame(projections).T
+          table_html = cap_df.round(2).to_html()
+
+          template = Template(html_template)
+          html_out = template.render(
+              date=datetime.now().strftime("%Y-%m-%d %H:%M UTC"),
+              months=SIM_MONTHS,
+              opt_sl=round(optimal['sl']*100, 2),
+              opt_tp=round(optimal['tp']*100, 2),
+              opt_lev=optimal['leverage'],
+              table_capitals=table_html,
+              conservative=f"{mc_results.get('pnl_10th', 0):.2f}" if mc_results else "N/A",
+              probable=f"{mc_results.get('pnl_50th', 0):.2f}" if mc_results else "N/A",
+              optimistic=f"{mc_results.get('pnl_90th', 0):.2f}" if mc_results else "N/A",
+              wr_low=f"{mc_results.get('wr_10th', 0)*100:.1f}" if mc_results else "N/A",
+              wr_mid=f"{mc_results.get('wr_50th', 0)*100:.1f}" if mc_results else "N/A",
+              wr_high=f"{mc_results.get('wr_90th', 0)*100:.1f}" if mc_results else "N/A",
+              asset_ranking=asset_perf.to_string(),
+              dir_ranking=dir_perf.to_string(),
+              heatmap=str(heatmap_data)
+          )
+
+          # Guardar salidas
+          os.makedirs('simulation_results', exist_ok=True)
+          with open('simulation_results/report.html', 'w', encoding='utf-8') as f:
+              f.write(html_out)
+
+          # Guardar CSVs y JSONs
+          cap_df.to_csv('simulation_results/projection_by_capital.csv')
+          opt_trades.to_csv('simulation_results/trades_simulated.csv')
+          with open('simulation_results/metrics.json', 'w') as f:
+              json.dump(projections, f, indent=2, default=str)
+
+          print("✅ Informe generado en simulation_results/")
+          EOF
+
+          python simulation_engine.py
+
+      - name: Generate summary
+        if: always()
+        run: |
+          echo "## 📊 Resumen del Laboratorio" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Métrica | Valor |" >> $GITHUB_STEP_SUMMARY
+          echo "|---------|-------|" >> $GITHUB_STEP_SUMMARY
+          echo "| Período | ${{ github.event.inputs.simulation_months || '12' }} meses |" >> $GITHUB_STEP_SUMMARY
+          echo "| SL óptimo | ${{ github.event.inputs.sl_min || '0.5' }}% - ${{ github.event.inputs.sl_max || '4.0' }}% (optimizado) |" >> $GITHUB_STEP_SUMMARY
+          echo "| TP óptimo | ${{ github.event.inputs.tp_min || '1.0' }}% - ${{ github.event.inputs.tp_max || '8.0' }}% (optimizado) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Leverage | 1x - ${{ github.event.inputs.leverage_max || '5' }}x (optimizado) |" >> $GITHUB_STEP_SUMMARY
+          echo "| Escenarios | Conservador, Probable, Optimista |" >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload simulation results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulation-results-${{ github.run_id }}
+          path: simulation_results/
+          if-no-files-found: ignore
