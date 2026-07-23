@@ -201,10 +201,11 @@ jobs:
           # ===================================================================
           def generate_synthetic_data(symbol, start_date, end_date, freq='5m'):
               """Genera datos OHLCV sintéticos realistas (random walk)"""
-              periods = int(((end_date - start_date).total_seconds()) / 300)  # 5 minutos
-              if periods < 10:
-                  periods = 100
-              dates = pd.date_range(start=start_date, end=end_date, periods=periods, freq='5min')
+              # Generar fechas con frecuencia de 5 minutos
+              dates = pd.date_range(start=start_date, end=end_date, freq='5min')
+              if len(dates) < 10:
+                  # Si el rango es demasiado corto, crear más puntos
+                  dates = pd.date_range(start=start_date, periods=100, freq='5min')
               # Random walk con drift y volatilidad
               returns = np.random.normal(0.0001, 0.005, len(dates))
               prices = 100 * np.exp(np.cumsum(returns))
@@ -407,7 +408,7 @@ jobs:
                   return self.trades, self.equity
 
           # ===================================================================
-          # 4. MÉTRICAS Y ESTADÍSTICAS (igual que antes)
+          # 4. MÉTRICAS Y ESTADÍSTICAS
           # ===================================================================
           def calculate_metrics(trades, equity):
               if len(trades) == 0:
